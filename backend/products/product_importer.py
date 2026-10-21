@@ -1,4 +1,4 @@
-﻿from decimal import Decimal
+from decimal import Decimal
 import hashlib
 import os
 import unicodedata
@@ -566,6 +566,9 @@ class ProductXlsxImporter:
                 if normalized_part.startswith("media/"):
                     normalized_part = f"/{normalized_part}"
                 if not normalized_part.startswith(("http://", "https://", "/media/")):
+                    continue
+                # Evitar URLs truncadas por errores en el Excel (ej. "https://ik")
+                if normalized_part.startswith(("http://", "https://")) and len(normalized_part) < 15:
                     continue
                 if normalized_part in seen:
                     continue

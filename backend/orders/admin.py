@@ -9,7 +9,7 @@ from django.utils.safestring import mark_safe
 
 from products.models import Product
 
-from .models import Order, OrderItem, PaidOrder, PendingDeliveryOrder
+from .models import Order, OrderItem, PaidOrder, PendingDeliveryOrder, ReviewOrder
 from cotidjango.api_pdf import (
     LABEL_SIZES,
     build_shipping_label_pdf,
@@ -172,7 +172,7 @@ class OrderAdmin(admin.ModelAdmin):
     autocomplete_fields = ("user",)
     inlines = [OrderItemInline]
     readonly_fields = ("total",)
-    actions = ["aprobar", "marcar_pagado", "cancelar"]
+    actions = ["mover_a_revisar", "mover_a_entregar", "mover_a_pagados", "cancelar"]
     change_form_template = "admin/orders/order/change_form.html"
     change_list_template = "admin/orders/order/change_list.html"
     fieldsets = (
@@ -217,17 +217,20 @@ class OrderAdmin(admin.ModelAdmin):
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)
-        if self.model == PaidOrder:
-            return qs.filter(status="paid")
+        if self.model == ReviewOrder:
+            return qs.filter(status="review")
         if self.model == PendingDeliveryOrder:
             return qs.filter(status="shipped")
-        return qs.exclude(status__in=("paid", "shipped"))
+        if self.model == PaidOrder:
+            return qs.filter(status="paid")
+        return qs.exclude(status__in=("review", "shipped", "paid"))
 
     def changelist_view(self, request, extra_context=None):
         extra_context = extra_context or {}
-        extra_context["pending_orders_count"] = Order.objects.exclude(status__in=("paid", "shipped")).count()
-        extra_context["paid_orders_count"] = Order.objects.filter(status="paid").count()
+        extra_context["pending_orders_count"] = Order.objects.exclude(status__in=("review", "shipped", "paid")).count()
+        extra_context["review_orders_count"] = Order.objects.filter(status="review").count()
         extra_context["pending_delivery_orders_count"] = Order.objects.filter(status="shipped").count()
+        extra_context["paid_orders_count"] = Order.objects.filter(status="paid").count()
         return super().changelist_view(request, extra_context=extra_context)
 
     def get_urls(self):
@@ -503,62 +506,98 @@ class OrderAdmin(admin.ModelAdmin):
             setattr(obj, field_name, (getattr(obj, field_name, "") or "").strip())
         super().save_model(request, obj, form, change)
 
-    @admin.action(description="Aprobar pedidos seleccionados")
-    def aprobar(self, request, queryset):
-        queryset.update(status="approved")
+    @admin.action(description="Mover a Pedidos a procesar")
+    def mover_a_procesar(self, request, queryset):
+        count = queryset.update(status="created")
+        self.message_user(
+            request,
+            f"Se movieron {count} pedido(s) a 'Pedidos a procesar'.",
+            messages.SUCCESS,
+        )
 
-    @admin.action(description="Marcar como pagado (transferir a Pedidos pagados)")
-    def marcar_pagado(self, request, queryset):
+    @admin.action(description="Mover a Pedidos a revisar")
+    def mover_a_revisar(self, request, queryset):
+        count = queryset.update(status="review")
+        self.message_user(
+            request,
+            f"Se movieron {count} pedido(s) a 'Pedidos a revisar'.",
+            messages.SUCCESS,
+        )
+
+    @admin.action(description="Mover a Pedidos a entregar")
+    def mover_a_entregar(self, request, queryset):
+        count = queryset.update(status="shipped")
+        self.message_user(
+            request,
+            f"Se movieron {count} pedido(s) a 'Pedidos a entregar'.",
+            messages.SUCCESS,
+        )
+
+    @admin.action(description="Mover a Pedidos pagados")
+    def mover_a_pagados(self, request, queryset):
         count = queryset.update(status="paid")
         self.message_user(
             request,
-            f"Se marcaron {count} pedido(s) como pagados y se transfirieron a 'Pedidos pagados'.",
+            f"Se movieron {count} pedido(s) a 'Pedidos pagados'.",
             messages.SUCCESS,
         )
 
     @admin.action(description="Cancelar pedidos seleccionados")
     def cancelar(self, request, queryset):
-        queryset.update(status="cancelled")
+        count = queryset.update(status="cancelled")
+        self.message_user(
+            request,
+            f"Se cancelaron {count} pedido(s).",
+            messages.WARNING,
+        )
+
+    # Aliases de compatibilidad
+    aprobar = mover_a_revisar
+    marcar_pagado = mover_a_pagados
 
 
-@admin.register(PaidOrder)
-class PaidOrderAdmin(OrderAdmin):
+@admin.register(ReviewOrder)
+class ReviewOrderAdmin(OrderAdmin):
     list_display = ("id", "nombre", "email", "status", "total", "creado_en", "acciones")
     list_filter = ("creado_en",)
-    actions = ["marcar_pendiente_entrega", "desmarcar_pagado", "cancelar"]
-
-    @admin.action(description="Mover a Pendientes a entregar")
-    def marcar_pendiente_entrega(self, request, queryset):
-        count = queryset.update(status="shipped")
-        self.message_user(
-            request,
-            f"Se movieron {count} pedido(s) a 'Pendientes a entregar'.",
-            messages.SUCCESS,
-        )
-
-    @admin.action(description="Revertir pago (devolver a Pedidos a procesar)")
-    def desmarcar_pagado(self, request, queryset):
-        count = queryset.update(status="approved")
-        self.message_user(
-            request,
-            f"Se revirtieron {count} pedido(s) y volvieron a 'Pedidos a procesar'.",
-            messages.INFO,
-        )
+    actions = ["mover_a_procesar", "mover_a_entregar", "mover_a_pagados", "cancelar"]
 
 
 @admin.register(PendingDeliveryOrder)
 class PendingDeliveryOrderAdmin(OrderAdmin):
     list_display = ("id", "nombre", "email", "status", "total", "creado_en", "acciones")
     list_filter = ("creado_en",)
-    actions = ["devolver_a_pagados", "cancelar"]
+    actions = ["mover_a_procesar", "mover_a_revisar", "mover_a_pagados", "cancelar"]
 
-    @admin.action(description="Devolver a Pedidos pagados")
-    def devolver_a_pagados(self, request, queryset):
-        count = queryset.update(status="paid")
-        self.message_user(
-            request,
-            f"Se devolvieron {count} pedido(s) a 'Pedidos pagados'.",
-            messages.INFO,
-        )
+    # Alias de compatibilidad
+    devolver_a_pagados = OrderAdmin.mover_a_pagados
+
+
+@admin.register(PaidOrder)
+class PaidOrderAdmin(OrderAdmin):
+    list_display = ("id", "nombre", "email", "status", "total", "creado_en", "acciones")
+    list_filter = ("creado_en",)
+    actions = ["mover_a_procesar", "mover_a_revisar", "mover_a_entregar", "cancelar"]
+
+    # Aliases de compatibilidad
+    marcar_pendiente_entrega = OrderAdmin.mover_a_entregar
+    desmarcar_pagado = OrderAdmin.mover_a_procesar
+
+
+_original_get_app_list = admin.site.get_app_list
+
+def _ordered_get_app_list(request, app_label=None):
+    app_list = _original_get_app_list(request, app_label=app_label)
+    order_sequence = ["order", "revieworder", "pendingdeliveryorder", "paidorder"]
+    for app in app_list:
+        if app.get("app_label") == "orders":
+            app["models"].sort(
+                key=lambda m: order_sequence.index(m.get("object_name", "").lower())
+                if m.get("object_name", "").lower() in order_sequence
+                else 99
+            )
+    return app_list
+
+admin.site.get_app_list = _ordered_get_app_list
 
 

@@ -8,12 +8,13 @@ from products.models import Product
 
 class Order(models.Model):
     STATUS_CHOICES = [
-        ("created", "Creado"),
+        ("created", "A procesar"),
+        ("review", "A revisar"),
+        ("shipped", "A entregar"),
+        ("paid", "Pagado"),
         ("approved", "Aprobado"),
         ("pending_payment", "Falta pago"),
         ("draft", "Borrador"),
-        ("paid", "Pagado"),
-        ("shipped", "Pendiente a entregar"),
         ("delivered", "Entregado"),
         ("cancelled", "Cancelado"),
     ]
@@ -39,8 +40,8 @@ class Order(models.Model):
 
     class Meta:
         ordering = ["-creado_en"]
-        verbose_name = "Pedido"
-        verbose_name_plural = "Pedidos"
+        verbose_name = "Pedido a procesar"
+        verbose_name_plural = "Pedidos a procesar"
 
     def __str__(self):
         return f"Pedido #{self.id or ''} - {self.nombre}"
@@ -51,18 +52,25 @@ class Order(models.Model):
         self.save(update_fields=["total"])
 
 
-class PaidOrder(Order):
+class ReviewOrder(Order):
     class Meta:
         proxy = True
-        verbose_name = "Pedido pagado"
-        verbose_name_plural = "Pedidos pagados"
+        verbose_name = "Pedido a revisar"
+        verbose_name_plural = "Pedidos a revisar"
 
 
 class PendingDeliveryOrder(Order):
     class Meta:
         proxy = True
-        verbose_name = "Pedido pendiente a entregar"
-        verbose_name_plural = "Pendientes a entregar"
+        verbose_name = "Pedido a entregar"
+        verbose_name_plural = "Pedidos a entregar"
+
+
+class PaidOrder(Order):
+    class Meta:
+        proxy = True
+        verbose_name = "Pedido pagado"
+        verbose_name_plural = "Pedidos pagados"
 
 
 class OrderItem(models.Model):

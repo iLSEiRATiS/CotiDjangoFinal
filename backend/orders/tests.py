@@ -10,8 +10,9 @@ from orders.admin import (
     OrderItemInline,
     PaidOrderAdmin,
     PendingDeliveryOrderAdmin,
+    ReviewOrderAdmin,
 )
-from orders.models import Order, OrderItem, PaidOrder, PendingDeliveryOrder
+from orders.models import Order, OrderItem, PaidOrder, PendingDeliveryOrder, ReviewOrder
 from products.models import Product
 
 User = get_user_model()
@@ -237,12 +238,13 @@ class OrderItemPriceUpdateTests(TestCase):
         self.assertIn("product_name", form.errors)
 
 
-class PaidOrderAdminTests(TestCase):
+class OrderWorkflowAdminTests(TestCase):
     def setUp(self):
         self.site = AdminSite()
         self.order_admin = OrderAdmin(Order, self.site)
-        self.paid_order_admin = PaidOrderAdmin(PaidOrder, self.site)
+        self.review_order_admin = ReviewOrderAdmin(ReviewOrder, self.site)
         self.pending_delivery_admin = PendingDeliveryOrderAdmin(PendingDeliveryOrder, self.site)
+        self.paid_order_admin = PaidOrderAdmin(PaidOrder, self.site)
         self.rf = RequestFactory()
         self.user = User.objects.create_superuser(
             username="superadmin",
@@ -267,14 +269,14 @@ class PaidOrderAdminTests(TestCase):
             status="approved",
             total=Decimal("200.00"),
         )
-        self.order_paid = Order.objects.create(
+        self.order_review = Order.objects.create(
             user=self.user,
-            nombre="Cliente Pagado",
-            email="pagado@test.com",
-            direccion="Calle 3",
+            nombre="Cliente A Revisar",
+            email="revisar@test.com",
+            direccion="Calle 2B",
             ciudad="CABA",
-            status="paid",
-            total=Decimal("300.00"),
+            status="review",
+            total=Decimal("250.00"),
         )
         self.order_pending_delivery = Order.objects.create(
             user=self.user,
@@ -285,99 +287,156 @@ class PaidOrderAdminTests(TestCase):
             status="shipped",
             total=Decimal("400.00"),
         )
+        self.order_paid = Order.objects.create(
+            user=self.user,
+            nombre="Cliente Pagado",
+            email="pagado@test.com",
+            direccion="Calle 3",
+            ciudad="CABA",
+            status="paid",
+            total=Decimal("300.00"),
+        )
 
-    def test_order_admin_excludes_paid_orders(self):
+    def _make_post_request(self, path):
+        req = self.rf.post(path)
+        req.user = self.user
+        setattr(req, "session", {})
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        setattr(req, "_messages", FallbackStorage(req))
+        return req
+
+    def test_order_admin_queryset_only_processing(self):
         req = self.rf.get("/admin/orders/order/")
         req.user = self.user
         qs = self.order_admin.get_queryset(req)
 
         self.assertIn(self.order_pending, qs)
         self.assertIn(self.order_approved, qs)
-        self.assertNotIn(self.order_paid, qs)
+        self.assertNotIn(self.order_review, qs)
         self.assertNotIn(self.order_pending_delivery, qs)
+        self.assertNotIn(self.order_paid, qs)
 
-    def test_paid_order_admin_includes_only_paid_orders(self):
-        req = self.rf.get("/admin/orders/paidorder/")
+    def test_review_order_admin_queryset_only_review(self):
+        req = self.rf.get("/admin/orders/revieworder/")
         req.user = self.user
-        qs = self.paid_order_admin.get_queryset(req)
+        qs = self.review_order_admin.get_queryset(req)
 
-        self.assertIn(self.order_paid, qs)
+        self.assertIn(self.order_review, qs)
         self.assertNotIn(self.order_pending, qs)
         self.assertNotIn(self.order_approved, qs)
         self.assertNotIn(self.order_pending_delivery, qs)
+        self.assertNotIn(self.order_paid, qs)
 
-    def test_pending_delivery_admin_includes_only_pending_delivery_orders(self):
+    def test_pending_delivery_admin_queryset_only_delivery(self):
         req = self.rf.get("/admin/orders/pendingdeliveryorder/")
         req.user = self.user
         qs = self.pending_delivery_admin.get_queryset(req)
 
         self.assertIn(self.order_pending_delivery, qs)
         self.assertNotIn(self.order_pending, qs)
+        self.assertNotIn(self.order_review, qs)
         self.assertNotIn(self.order_paid, qs)
 
-    def test_marcar_pagado_action_transfers_order_to_paid_tab(self):
-        req = self.rf.post("/admin/orders/order/")
+    def test_paid_order_admin_queryset_only_paid(self):
+        req = self.rf.get("/admin/orders/paidorder/")
         req.user = self.user
-        from django.contrib.messages.storage.fallback import FallbackStorage
-        setattr(req, "session", {})
-        setattr(req, "_messages", FallbackStorage(req))
+        qs = self.paid_order_admin.get_queryset(req)
 
+        self.assertIn(self.order_paid, qs)
+        self.assertNotIn(self.order_pending, qs)
+        self.assertNotIn(self.order_review, qs)
+        self.assertNotIn(self.order_pending_delivery, qs)
+
+    # --- MOVING FROM PROCESAR ---
+    def test_move_from_procesar_to_revisar(self):
+        req = self._make_post_request("/admin/orders/order/")
+        self.order_admin.mover_a_revisar(req, Order.objects.filter(pk=self.order_pending.pk))
+        self.order_pending.refresh_from_db()
+        self.assertEqual(self.order_pending.status, "review")
+
+    def test_move_from_procesar_to_entregar(self):
+        req = self._make_post_request("/admin/orders/order/")
+        self.order_admin.mover_a_entregar(req, Order.objects.filter(pk=self.order_pending.pk))
+        self.order_pending.refresh_from_db()
+        self.assertEqual(self.order_pending.status, "shipped")
+
+    def test_move_from_procesar_to_pagados(self):
+        req = self._make_post_request("/admin/orders/order/")
+        self.order_admin.mover_a_pagados(req, Order.objects.filter(pk=self.order_pending.pk))
+        self.order_pending.refresh_from_db()
+        self.assertEqual(self.order_pending.status, "paid")
+
+    # --- MOVING FROM REVISAR ---
+    def test_move_from_revisar_to_procesar(self):
+        req = self._make_post_request("/admin/orders/revieworder/")
+        self.review_order_admin.mover_a_procesar(req, ReviewOrder.objects.filter(pk=self.order_review.pk))
+        self.order_review.refresh_from_db()
+        self.assertEqual(self.order_review.status, "created")
+
+    def test_move_from_revisar_to_entregar(self):
+        req = self._make_post_request("/admin/orders/revieworder/")
+        self.review_order_admin.mover_a_entregar(req, ReviewOrder.objects.filter(pk=self.order_review.pk))
+        self.order_review.refresh_from_db()
+        self.assertEqual(self.order_review.status, "shipped")
+
+    def test_move_from_revisar_to_pagados(self):
+        req = self._make_post_request("/admin/orders/revieworder/")
+        self.review_order_admin.mover_a_pagados(req, ReviewOrder.objects.filter(pk=self.order_review.pk))
+        self.order_review.refresh_from_db()
+        self.assertEqual(self.order_review.status, "paid")
+
+    # --- MOVING FROM ENTREGAR ---
+    def test_move_from_entregar_to_procesar(self):
+        req = self._make_post_request("/admin/orders/pendingdeliveryorder/")
+        self.pending_delivery_admin.mover_a_procesar(req, PendingDeliveryOrder.objects.filter(pk=self.order_pending_delivery.pk))
+        self.order_pending_delivery.refresh_from_db()
+        self.assertEqual(self.order_pending_delivery.status, "created")
+
+    def test_move_from_entregar_to_revisar(self):
+        req = self._make_post_request("/admin/orders/pendingdeliveryorder/")
+        self.pending_delivery_admin.mover_a_revisar(req, PendingDeliveryOrder.objects.filter(pk=self.order_pending_delivery.pk))
+        self.order_pending_delivery.refresh_from_db()
+        self.assertEqual(self.order_pending_delivery.status, "review")
+
+    def test_move_from_entregar_to_pagados(self):
+        req = self._make_post_request("/admin/orders/pendingdeliveryorder/")
+        self.pending_delivery_admin.mover_a_pagados(req, PendingDeliveryOrder.objects.filter(pk=self.order_pending_delivery.pk))
+        self.order_pending_delivery.refresh_from_db()
+        self.assertEqual(self.order_pending_delivery.status, "paid")
+
+    # --- MOVING FROM PAGADOS ---
+    def test_move_from_pagados_to_procesar(self):
+        req = self._make_post_request("/admin/orders/paidorder/")
+        self.paid_order_admin.mover_a_procesar(req, PaidOrder.objects.filter(pk=self.order_paid.pk))
+        self.order_paid.refresh_from_db()
+        self.assertEqual(self.order_paid.status, "created")
+
+    def test_move_from_pagados_to_revisar(self):
+        req = self._make_post_request("/admin/orders/paidorder/")
+        self.paid_order_admin.mover_a_revisar(req, PaidOrder.objects.filter(pk=self.order_paid.pk))
+        self.order_paid.refresh_from_db()
+        self.assertEqual(self.order_paid.status, "review")
+
+    def test_move_from_pagados_to_entregar(self):
+        req = self._make_post_request("/admin/orders/paidorder/")
+        self.paid_order_admin.mover_a_entregar(req, PaidOrder.objects.filter(pk=self.order_paid.pk))
+        self.order_paid.refresh_from_db()
+        self.assertEqual(self.order_paid.status, "shipped")
+
+    # --- BACKWARD COMPATIBILITY ALIASES ---
+    def test_compatibility_action_aliases(self):
+        req = self._make_post_request("/admin/orders/order/")
         self.order_admin.marcar_pagado(req, Order.objects.filter(pk=self.order_pending.pk))
         self.order_pending.refresh_from_db()
         self.assertEqual(self.order_pending.status, "paid")
 
-        qs_pending = self.order_admin.get_queryset(req)
-        qs_paid = self.paid_order_admin.get_queryset(req)
-        self.assertNotIn(self.order_pending, qs_pending)
-        self.assertIn(self.order_pending, qs_paid)
-
-    def test_desmarcar_pagado_action_reverts_order_to_pending_tab(self):
-        req = self.rf.post("/admin/orders/paidorder/")
-        req.user = self.user
-        from django.contrib.messages.storage.fallback import FallbackStorage
-        setattr(req, "session", {})
-        setattr(req, "_messages", FallbackStorage(req))
-
-        self.paid_order_admin.desmarcar_pagado(req, PaidOrder.objects.filter(pk=self.order_paid.pk))
-        self.order_paid.refresh_from_db()
-        self.assertEqual(self.order_paid.status, "approved")
-
-        qs_pending = self.order_admin.get_queryset(req)
-        qs_paid = self.paid_order_admin.get_queryset(req)
-        self.assertIn(self.order_paid, qs_pending)
-        self.assertNotIn(self.order_paid, qs_paid)
-
-    def test_paid_order_can_move_to_pending_delivery_tab(self):
-        req = self.rf.post("/admin/orders/paidorder/")
-        req.user = self.user
-        from django.contrib.messages.storage.fallback import FallbackStorage
-        setattr(req, "session", {})
-        setattr(req, "_messages", FallbackStorage(req))
-
-        self.paid_order_admin.marcar_pendiente_entrega(
-            req,
-            PaidOrder.objects.filter(pk=self.order_paid.pk),
-        )
+        self.paid_order_admin.marcar_pendiente_entrega(req, PaidOrder.objects.filter(pk=self.order_paid.pk))
         self.order_paid.refresh_from_db()
         self.assertEqual(self.order_paid.status, "shipped")
-        self.assertIn(self.order_paid, self.pending_delivery_admin.get_queryset(req))
-        self.assertNotIn(self.order_paid, self.paid_order_admin.get_queryset(req))
 
-    def test_pending_delivery_order_can_return_to_paid_tab(self):
-        req = self.rf.post("/admin/orders/pendingdeliveryorder/")
-        req.user = self.user
-        from django.contrib.messages.storage.fallback import FallbackStorage
-        setattr(req, "session", {})
-        setattr(req, "_messages", FallbackStorage(req))
-
-        self.pending_delivery_admin.devolver_a_pagados(
-            req,
-            PendingDeliveryOrder.objects.filter(pk=self.order_pending_delivery.pk),
-        )
+        self.pending_delivery_admin.devolver_a_pagados(req, PendingDeliveryOrder.objects.filter(pk=self.order_pending_delivery.pk))
         self.order_pending_delivery.refresh_from_db()
         self.assertEqual(self.order_pending_delivery.status, "paid")
-        self.assertIn(self.order_pending_delivery, self.paid_order_admin.get_queryset(req))
-        self.assertNotIn(self.order_pending_delivery, self.pending_delivery_admin.get_queryset(req))
 
     def test_changelist_view_has_accurate_counts(self):
         req = self.rf.get("/admin/orders/order/")
@@ -388,6 +447,16 @@ class PaidOrderAdminTests(TestCase):
 
         resp = self.order_admin.changelist_view(req)
         self.assertEqual(resp.context_data["pending_orders_count"], 2)
-        self.assertEqual(resp.context_data["paid_orders_count"], 1)
+        self.assertEqual(resp.context_data["review_orders_count"], 1)
         self.assertEqual(resp.context_data["pending_delivery_orders_count"], 1)
+        self.assertEqual(resp.context_data["paid_orders_count"], 1)
 
+    def test_admin_app_models_ordered_sequence(self):
+        from django.contrib import admin
+        req = self.rf.get("/admin/")
+        req.user = self.user
+        apps = admin.site.get_app_list(req)
+        orders_app = next(a for a in apps if a["app_label"] == "orders")
+        model_names = [m["object_name"] for m in orders_app["models"]]
+        expected = ["Order", "ReviewOrder", "PendingDeliveryOrder", "PaidOrder"]
+        self.assertEqual(model_names, expected)
