@@ -36,6 +36,7 @@ def _get_order_for_user(user, pk):
 
 
 class CartValidateView(APIView):
+    authentication_classes = []
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
