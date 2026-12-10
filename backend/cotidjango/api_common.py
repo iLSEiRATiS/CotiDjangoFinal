@@ -484,6 +484,7 @@ def resolve_discount_for_product(product: Product):
         final_price = Decimal("0.00")
     return {
         "final_price": final_price,
+        "has_exact_offer_price": bool(exact_offer_price is not None and exact_offer_price > 0),
         "meta": {
             "percent": float(pct),
             "label": f"-{pct}%",

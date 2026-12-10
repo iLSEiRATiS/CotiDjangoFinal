@@ -26,7 +26,7 @@ from .api_auth import (
     AuthResetPasswordView,
 )
 from .api_contact import HomeImagesView, StoreConfigView, SupplierContactCreateView
-from .api_orders import MyOrdersView, OrderCreateView, OrderDetailView, OrderMarkPaidView, OrderPdfView
+from .api_orders import CartValidateView, MyOrdersView, OrderCreateView, OrderDetailView, OrderMarkPaidView, OrderPdfView
 from .api_products import OffersListView, ProductDetailView, ProductListView
 from .api_products import CategoriesListView
 
@@ -54,6 +54,7 @@ __all__ = [
     "AuthMeView",
     "AuthRegisterView",
     "AuthResetPasswordView",
+    "CartValidateView",
     "CategoriesListView",
     "HomeImagesView",
     "MyOrdersView",

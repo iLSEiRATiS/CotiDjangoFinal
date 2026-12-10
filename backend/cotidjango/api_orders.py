@@ -8,8 +8,22 @@ from rest_framework.views import APIView
 
 from orders.models import Order, OrderItem
 from products.models import StoreSettings
-from .api_common import build_invoice_pdf, resolve_product, send_admin_order_email, send_invoice_email, serialize_order
-from .api_order_utils import build_order_item_input
+from .api_common import (
+    _collect_product_images,
+    build_invoice_pdf,
+    resolve_discount_for_product,
+    resolve_product,
+    send_admin_order_email,
+    send_invoice_email,
+    serialize_order,
+)
+from .api_order_utils import (
+    build_order_item_input,
+    extract_base_product_id,
+    is_product_item_available,
+    normalize_order_item_attrs,
+    resolve_current_product_price,
+)
 
 
 def _get_order_for_user(user, pk):
@@ -19,6 +33,80 @@ def _get_order_for_user(user, pk):
     if order.user_id != user.id and not user.is_staff:
         return None, Response({"error": "Sin permiso"}, status=status.HTTP_403_FORBIDDEN)
     return order, None
+
+
+class CartValidateView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        raw_items = request.data.get("items") or []
+        if not isinstance(raw_items, list):
+            return Response({"error": "Formato de carrito invalido"}, status=status.HTTP_400_BAD_REQUEST)
+
+        validated_items = []
+        removed_items = []
+        price_updated = False
+
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            cart_item_id = raw.get("id")
+            raw_prod_id = raw.get("productId") or raw.get("product_id") or raw.get("product") or raw.get("id") or raw.get("slug")
+            resolved_id = extract_base_product_id(raw_prod_id)
+            product = resolve_product(resolved_id)
+            attrs = normalize_order_item_attrs(raw.get("attributes") or raw.get("atributos") or {})
+            try:
+                qty = max(1, int(raw.get("qty") or raw.get("cantidad") or 1))
+            except (TypeError, ValueError):
+                qty = 1
+
+            available, reason, label = is_product_item_available(product, attrs)
+            if not available:
+                removed_items.append({
+                    "id": cart_item_id,
+                    "productId": str(product.id) if product else str(resolved_id or ""),
+                    "name": (product.nombre if product else None) or raw.get("name") or raw.get("nombre") or "Producto",
+                    "attributes": attrs,
+                    "reason": reason,
+                    "label": label,
+                })
+                continue
+
+            current_price_dec = resolve_current_product_price(product, attrs, resolve_discount_for_product)
+            current_price = float(current_price_dec)
+            previous_price_raw = raw.get("price") if raw.get("price") is not None else raw.get("precio")
+            try:
+                previous_price = round(float(previous_price_raw), 2) if previous_price_raw is not None else None
+            except (TypeError, ValueError):
+                previous_price = None
+
+            item_price_changed = previous_price is not None and abs(previous_price - current_price) > 0.009
+            if item_price_changed:
+                price_updated = True
+
+            images = _collect_product_images(product, request)
+            discount = resolve_discount_for_product(product)
+
+            validated_items.append({
+                "id": cart_item_id,
+                "productId": str(product.id),
+                "name": product.nombre,
+                "price": current_price,
+                "priceOriginal": float(product.precio),
+                "previousPrice": previous_price,
+                "priceChanged": item_price_changed,
+                "qty": qty,
+                "attributes": attrs,
+                "imageUrl": images[0] if images else "",
+                "discount": discount["meta"] if discount else None,
+            })
+
+        return Response({
+            "items": validated_items,
+            "removed": removed_items,
+            "priceUpdated": price_updated,
+            "hasChanges": bool(removed_items or price_updated),
+        })
 
 
 class OrderCreateView(APIView):
@@ -53,11 +141,41 @@ class OrderCreateView(APIView):
         if not isinstance(raw_items, list) or not raw_items:
             return Response({"error": "Carrito vacio"}, status=status.HTTP_400_BAD_REQUEST)
 
-        built_items = [build_order_item_input(raw, resolve_product) for raw in raw_items]
-        built_items = [item for item in built_items if item["name"]]
+        built_items = [
+            build_order_item_input(
+                raw,
+                resolve_product,
+                resolve_discount_fn=resolve_discount_for_product,
+                force_current_price=True,
+            )
+            for raw in raw_items
+            if isinstance(raw, dict)
+        ]
 
+        unavailable_items = [item for item in built_items if not item["available"]]
+        if unavailable_items:
+            removed_names = [item["name"] or item["base_name"] or "Producto" for item in unavailable_items]
+            return Response(
+                {
+                    "error": f"Algunos productos de tu carrito están sin stock o no disponibles y deben retirarse: {', '.join(removed_names)}.",
+                    "outOfStockItems": [
+                        {
+                            "productId": str(item["product"].id) if item["product"] else str(item.get("raw_product_id") or ""),
+                            "name": item["name"] or item["base_name"] or "Producto",
+                            "attributes": item["attrs"],
+                            "reason": item["unavailable_reason"],
+                            "label": item["unavailable_label"],
+                        }
+                        for item in unavailable_items
+                    ],
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        built_items = [item for item in built_items if item["name"] and item["product"] is not None]
         if not built_items:
             return Response({"error": "Carrito vacio"}, status=status.HTTP_400_BAD_REQUEST)
+
         total_amount = sum((item["price"] * item["qty"] for item in built_items), Decimal("0.00"))
         min_order_amount = StoreSettings.get_solo().min_order_amount
         if total_amount < min_order_amount:
@@ -82,9 +200,6 @@ class OrderCreateView(APIView):
                 total=Decimal("0.00"),
             )
             for item in built_items:
-                if item["product"] is None:
-                    transaction.set_rollback(True)
-                    return Response({"error": "Producto no encontrado"}, status=status.HTTP_400_BAD_REQUEST)
                 OrderItem.objects.create(
                     order=order,
                     product=item["product"],

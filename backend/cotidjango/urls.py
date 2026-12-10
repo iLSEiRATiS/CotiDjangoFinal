@@ -63,6 +63,7 @@ urlpatterns += [
     re_path(r"^api/supplier-contacts/?$", api_bridge.SupplierContactCreateView.as_view(), name="api-bridge-supplier-contacts"),
     re_path(r"^api/products/?$", api_bridge.ProductListView.as_view(), name="api-bridge-products"),
     re_path(r"^api/products/(?P<pk>[^/]+)/?$", api_bridge.ProductDetailView.as_view(), name="api-bridge-product-detail"),
+    re_path(r"^api/cart/validate/?$", api_bridge.CartValidateView.as_view(), name="api-bridge-cart-validate"),
     re_path(r"^api/orders/?$", api_bridge.OrderCreateView.as_view(), name="api-bridge-orders"),
     re_path(r"^api/orders/mine/?$", api_bridge.MyOrdersView.as_view(), name="api-bridge-orders-mine"),
     re_path(r"^api/orders/(?P<pk>[^/]+)/pdf/?$", api_bridge.OrderPdfView.as_view(), name="api-bridge-order-pdf"),

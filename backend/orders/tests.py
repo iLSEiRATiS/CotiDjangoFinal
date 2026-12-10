@@ -460,3 +460,430 @@ class OrderWorkflowAdminTests(TestCase):
         model_names = [m["object_name"] for m in orders_app["models"]]
         expected = ["Order", "ReviewOrder", "PendingDeliveryOrder", "PaidOrder"]
         self.assertEqual(model_names, expected)
+
+
+class CartSyncAndOrderValidationApiTests(TestCase):
+    def setUp(self):
+        from rest_framework.test import APIClient
+        from products.models import Offer, StoreSettings
+
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            username="buyer1",
+            email="buyer1@test.com",
+            password="password123",
+            name="Comprador Uno",
+            phone="1155551234",
+            address="Av. Siempre Viva 742",
+            city="CABA",
+            zip_code="1000",
+        )
+        self.seller = User.objects.create_superuser(
+            username="seller",
+            email="seller@test.com",
+            password="password123",
+        )
+        StoreSettings.objects.update_or_create(pk=1, defaults={"min_order_amount": Decimal("1000.00")})
+
+        self.prod_updated = Product.objects.create(
+            user=self.seller,
+            nombre="Globo Perlado",
+            precio=Decimal("1500.00"),
+            sin_stock=False,
+            activo=True,
+        )
+        self.prod_out_of_stock = Product.objects.create(
+            user=self.seller,
+            nombre="Vela Sin Stock",
+            precio=Decimal("800.00"),
+            sin_stock=True,
+            activo=True,
+        )
+        self.prod_variant = Product.objects.create(
+            user=self.seller,
+            nombre="Vela Ondulada",
+            precio=Decimal("975.00"),
+            atributos={"Color": ["Plateado", "Dorado"]},
+            atributos_sin_stock={"Color": ["Plateado"]},
+            atributos_precio={"Color": {"Plateado": 975.0, "Dorado": 1200.0}},
+            sin_stock=False,
+            activo=True,
+        )
+        self.prod_inactive = Product.objects.create(
+            user=self.seller,
+            nombre="Producto Pausado",
+            precio=Decimal("2000.00"),
+            sin_stock=False,
+            activo=False,
+        )
+        self.offer_model = Offer
+
+    def _shipping_payload(self):
+        return {
+            "name": "Comprador Uno",
+            "email": "buyer1@test.com",
+            "phone": "1155551234",
+            "address": "Av. Siempre Viva 742",
+            "city": "CABA",
+            "zip": "1000",
+        }
+
+    def test_cart_validate_updates_prices_and_removes_unavailable_items(self):
+        resp = self.client.post(
+            "/api/cart/validate",
+            {
+                "items": [
+                    {
+                        "id": str(self.prod_updated.id),
+                        "productId": str(self.prod_updated.id),
+                        "price": 900.00,  # precio viejo en el carrito
+                        "qty": 2,
+                    },
+                    {
+                        "id": f"{self.prod_variant.id}::Color:Dorado",
+                        "productId": str(self.prod_variant.id),
+                        "attributes": {"Color": "Dorado"},
+                        "price": 1000.00,
+                        "qty": 1,
+                    },
+                    {
+                        "id": str(self.prod_out_of_stock.id),
+                        "productId": str(self.prod_out_of_stock.id),
+                        "price": 800.00,
+                        "qty": 1,
+                    },
+                    {
+                        "id": f"{self.prod_variant.id}::Color:Plateado",
+                        "productId": str(self.prod_variant.id),
+                        "attributes": {"Color": "Plateado"},
+                        "price": 975.00,
+                        "qty": 1,
+                    },
+                    {
+                        "id": str(self.prod_inactive.id),
+                        "productId": str(self.prod_inactive.id),
+                        "price": 2000.00,
+                        "qty": 1,
+                    },
+                    {
+                        "id": "999999",
+                        "productId": "999999",
+                        "name": "Producto Borrado",
+                        "price": 500.00,
+                        "qty": 1,
+                    },
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertTrue(data["priceUpdated"])
+        self.assertTrue(data["hasChanges"])
+        self.assertEqual(len(data["items"]), 2)
+        self.assertEqual(data["items"][0]["price"], 1500.0)
+        self.assertTrue(data["items"][0]["priceChanged"])
+        self.assertEqual(data["items"][1]["price"], 1200.0)
+        self.assertEqual(len(data["removed"]), 4)
+        reasons = {r["id"]: r["reason"] for r in data["removed"]}
+        self.assertEqual(reasons[str(self.prod_out_of_stock.id)], "out_of_stock")
+        self.assertEqual(reasons[f"{self.prod_variant.id}::Color:Plateado"], "variant_out_of_stock")
+        self.assertEqual(reasons[str(self.prod_inactive.id)], "inactive")
+        self.assertEqual(reasons["999999"], "not_found")
+
+    def test_order_create_uses_current_db_price_for_order_and_pdf(self):
+        from cotidjango.api_pdf import build_invoice_pdf
+
+        self.client.force_authenticate(user=self.user)
+        resp = self.client.post(
+            "/api/orders",
+            {
+                "items": [
+                    {
+                        "productId": str(self.prod_updated.id),
+                        "name": "Globo Perlado",
+                        "price": 500.00,  # precio viejo que intenta enviar el cliente
+                        "qty": 2,
+                    }
+                ],
+                "shipping": self._shipping_payload(),
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 201, resp.json())
+        order_data = resp.json()["order"]
+        self.assertEqual(order_data["items"][0]["price"], 1500.0)
+        self.assertEqual(order_data["totals"]["amount"], 3000.0)
+
+        order = Order.objects.get(pk=order_data["id"])
+        self.assertEqual(order.total, Decimal("3000.00"))
+        self.assertEqual(order.items.first().precio_unitario, Decimal("1500.00"))
+        pdf_bytes = build_invoice_pdf(order)
+        self.assertTrue(pdf_bytes.startswith(b"%PDF"))
+
+    def test_order_create_rejects_out_of_stock_product_and_variant(self):
+        self.client.force_authenticate(user=self.user)
+        resp = self.client.post(
+            "/api/orders",
+            {
+                "items": [
+                    {
+                        "productId": str(self.prod_updated.id),
+                        "price": 1500.00,
+                        "qty": 1,
+                    },
+                    {
+                        "productId": str(self.prod_out_of_stock.id),
+                        "price": 800.00,
+                        "qty": 1,
+                    },
+                    {
+                        "productId": str(self.prod_variant.id),
+                        "attributes": {"Color": "plateado"},
+                        "price": 975.00,
+                        "qty": 1,
+                    },
+                ],
+                "shipping": self._shipping_payload(),
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 400)
+        data = resp.json()
+        self.assertIn("outOfStockItems", data)
+        self.assertEqual(len(data["outOfStockItems"]), 2)
+        self.assertEqual(Order.objects.filter(user=self.user).count(), 0)
+
+    def test_cart_validate_and_order_use_product_price_over_stale_identical_variant_map(self):
+        # Caso real observado en BD: producto actualizado a 7128 pero atributos_precio conservo valores identicos viejos
+        prod = Product.objects.create(
+            user=self.seller,
+            nombre="Poncho",
+            precio=Decimal("7128.00"),
+            atributos={"Talle": ["4", "6"]},
+            atributos_precio={"Talle": {"4": 4702.53, "6": 4702.53}},
+            sin_stock=False,
+            activo=True,
+        )
+        resp = self.client.post(
+            "/api/cart/validate",
+            {
+                "items": [
+                    {
+                        "id": f"{prod.id}::Talle:4",
+                        "productId": str(prod.id),
+                        "attributes": {"Talle": "4"},
+                        "price": 4702.53,
+                        "qty": 1,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["items"][0]["price"], 7128.0)
+
+    def test_order_pdf_contains_updated_price_and_total(self):
+        import re
+        import zlib
+
+        self.client.force_authenticate(user=self.user)
+        # Cliente intenta comprar con precio viejo $500; precio real en BD es $1500
+        create_resp = self.client.post(
+            "/api/orders",
+            {
+                "items": [
+                    {
+                        "productId": str(self.prod_updated.id),
+                        "name": "Globo Perlado",
+                        "price": 500.00,
+                        "qty": 2,
+                    }
+                ],
+                "shipping": self._shipping_payload(),
+            },
+            format="json",
+        )
+        self.assertEqual(create_resp.status_code, 201)
+        order_id = create_resp.json()["order"]["id"]
+
+        pdf_resp = self.client.get(f"/api/orders/{order_id}/pdf")
+        self.assertEqual(pdf_resp.status_code, 200)
+        self.assertEqual(pdf_resp["Content-Type"], "application/pdf")
+
+        # Extraer texto de los streams ReportLab (ASCII85Decode + FlateDecode)
+        import base64
+        raw_pdf = pdf_resp.content
+        extracted_chunks = []
+        for match in re.finditer(rb"stream\r?\n(.*?)\r?\n?endstream", raw_pdf, flags=re.DOTALL):
+            chunk = match.group(1).strip()
+            try:
+                raw_a85 = b"<~" + chunk if chunk.endswith(b"~>") and not chunk.startswith(b"<~") else chunk
+                chunk = base64.a85decode(raw_a85, adobe=raw_a85.startswith(b"<~"))
+            except Exception:
+                pass
+            try:
+                chunk = zlib.decompress(chunk)
+            except Exception:
+                pass
+            extracted_chunks.append(chunk.decode("latin-1", errors="ignore"))
+        pdf_text = "\n".join(extracted_chunks)
+
+        # Formato argentino usado en api_pdf.py: $1.500,00 y $3.000,00
+        self.assertIn("1.500,00", pdf_text)
+        self.assertIn("3.000,00", pdf_text)
+        self.assertNotIn("500,00", pdf_text.replace("1.500,00", ""))
+
+    def test_offer_discount_and_expiration_reflected_in_cart_and_order(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        now = timezone.now()
+        offer = self.offer_model.objects.create(
+            nombre="Promo 20%",
+            porcentaje=Decimal("20.00"),
+            producto=self.prod_updated,
+            slug=f"xlsx-offer-product-{self.prod_updated.id}",
+            activo=True,
+            empieza=now - timedelta(hours=1),
+            termina=now + timedelta(hours=1),
+        )
+
+        resp_active = self.client.post(
+            "/api/cart/validate",
+            {
+                "items": [
+                    {
+                        "id": str(self.prod_updated.id),
+                        "productId": str(self.prod_updated.id),
+                        "price": 1500.00,
+                        "qty": 1,
+                    }
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(resp_active.status_code, 200)
+        self.assertEqual(resp_active.json()["items"][0]["price"], 1200.0)
+        self.assertTrue(resp_active.json()["priceUpdated"])
+
+        # Expira la oferta: vuelve al precio regular $1500
+        offer.termina = now - timedelta(minutes=1)
+        offer.save(update_fields=["termina"])
+
+        self.client.force_authenticate(user=self.user)
+        order_resp = self.client.post(
+            "/api/orders",
+            {
+                "items": [
+                    {
+                        "productId": str(self.prod_updated.id),
+                        "price": 1200.00,
+                        "qty": 1,
+                    }
+                ],
+                "shipping": self._shipping_payload(),
+            },
+            format="json",
+        )
+        self.assertEqual(order_resp.status_code, 201)
+        self.assertEqual(order_resp.json()["order"]["items"][0]["price"], 1500.0)
+        self.assertEqual(order_resp.json()["order"]["totals"]["amount"], 1500.0)
+
+    def test_order_create_validates_min_amount_against_updated_price(self):
+        # Si el precio en carrito viejo era $1500 (superaba minimo $1000), pero bajo a $400, debe rechazar por minimo
+        self.prod_updated.precio = Decimal("400.00")
+        self.prod_updated.save(update_fields=["precio"])
+
+        self.client.force_authenticate(user=self.user)
+        resp = self.client.post(
+            "/api/orders",
+            {
+                "items": [
+                    {
+                        "productId": str(self.prod_updated.id),
+                        "price": 1500.00,
+                        "qty": 1,
+                    }
+                ],
+                "shipping": self._shipping_payload(),
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("mínimo", resp.json()["error"].lower())
+
+    def test_cart_validate_accent_and_case_insensitive_variant_out_of_stock(self):
+        prod = Product.objects.create(
+            user=self.seller,
+            nombre="Globo Diseño",
+            precio=Decimal("1000.00"),
+            atributos={"Diseño": ["Corazón", "Estrella"]},
+            atributos_sin_stock={"Diseño": ["Corazón"]},
+            sin_stock=False,
+            activo=True,
+        )
+        resp = self.client.post(
+            "/api/cart/validate",
+            {
+                "items": [
+                    {
+                        "id": f"{prod.id}::Diseño:Corazón",
+                        "productId": str(prod.id),
+                        "attributes": {"diseno": "corazon"},
+                        "price": 1000.00,
+                        "qty": 1,
+                    },
+                    {
+                        "id": f"{prod.id}::Diseño:Estrella",
+                        "productId": str(prod.id),
+                        "attributes": {"Diseño": "Estrella"},
+                        "price": 1000.00,
+                        "qty": 1,
+                    },
+                ]
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(len(data["items"]), 1)
+        self.assertEqual(data["items"][0]["attributes"], {"Diseño": "Estrella"})
+        self.assertEqual(len(data["removed"]), 1)
+        self.assertEqual(data["removed"][0]["reason"], "variant_out_of_stock")
+
+    def test_admin_order_patch_keeps_explicit_admin_price_override(self):
+        order = Order.objects.create(
+            user=self.user,
+            nombre="Comprador Uno",
+            email="buyer1@test.com",
+            direccion="Calle 1",
+            ciudad="CABA",
+            total=Decimal("1500.00"),
+        )
+        OrderItem.objects.create(
+            order=order,
+            product=self.prod_updated,
+            product_name=self.prod_updated.nombre,
+            cantidad=1,
+            precio_unitario=Decimal("1500.00"),
+        )
+        self.client.force_authenticate(user=self.seller)
+        resp = self.client.patch(
+            f"/api/admin/orders/{order.id}",
+            {
+                "status": "approved",
+                "items": [
+                    {
+                        "productId": str(self.prod_updated.id),
+                        "name": self.prod_updated.nombre,
+                        "price": 999.00,
+                        "qty": 2,
+                    }
+                ],
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["items"][0]["price"], 999.0)
+        self.assertEqual(resp.json()["totals"]["amount"], 1998.0)
